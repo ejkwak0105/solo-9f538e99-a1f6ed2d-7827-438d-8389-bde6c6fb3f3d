@@ -1,14 +1,23 @@
-# Trial service for the thermal-strip periodic-pulse batch API.
+# Trial service for the thermal-strip periodic-pulse batch API and the
+# thermal-expansion correction API.
 # Start with:  docker compose up --build
-# Then:        curl -s -X POST http://localhost:8080/api/v1/batch \
-#                  -H 'Content-Type: application/json' \
-#                  -d @test/example_request.json
+# Batch example:
+#   curl -s -X POST http://localhost:8080/api/v1/batch \
+#     -H 'Content-Type: application/json' \
+#     -d @test/example_request.json
+# Thermal-expansion correction (canonical task case ->
+#   mechanical PP range 0.00361490 .. 0.00542235):
+#   curl -s -X POST http://localhost:8080/api/v1/correction \
+#     -H 'Content-Type: application/json' \
+#     -d @test/correction_canonical.json
+# The same fixture is also baked into the image at
+# /usr/share/thermal-batch/correction_canonical.json.
 services:
   thermal-batch:
     build:
       context: .
       dockerfile: Dockerfile
-    image: thermal-batch:1.0.0
+    image: thermal-batch:1.1.0
     container_name: thermal-batch
     restart: unless-stopped
     ports:
@@ -25,9 +34,9 @@ services:
       timeout: 3s
       start_period: 2s
       retries: 10
-    # The solver is single-threaded and a 32-group batch uses a few tens of
-    # milliseconds of one core; cap the container to one CPU as the task
-    # budget is expressed in single-core CPU time.
+    # The solver is single-threaded and a full 32-segment correction batch
+    # uses a few tens of milliseconds of one core; cap the container to one
+    # CPU as the task budget is expressed in single-core CPU time.
     deploy:
       resources:
         limits:

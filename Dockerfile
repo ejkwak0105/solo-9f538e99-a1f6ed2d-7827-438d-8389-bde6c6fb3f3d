@@ -7,9 +7,12 @@ WORKDIR /src
 # Copy the whole source tree (see .dockerignore).
 COPY . .
 
-# Build the static service binary and the test binary, then run the test
-# binary so a broken image fails the build.
-RUN make clean && make static-app test && ./build/test_solver
+# Build the static service binary and all test binaries, then run both
+# test suites so a broken image fails the build.  `make test` runs the
+# 37-check batch suite and the 87-check thermal-correction suite.
+RUN make clean && make static-app test \
+    && ./build/test_solver \
+    && ./build/test_correction
 
 FROM debian:bookworm-slim AS runtime
 
@@ -17,6 +20,9 @@ FROM debian:bookworm-slim AS runtime
 # package install is required.
 COPY --from=builder /src/build/thermal-batch-static /usr/local/bin/thermal-batch
 COPY test/example_request.json /usr/share/thermal-batch/example_request.json
+COPY test/correction_canonical.json /usr/share/thermal-batch/correction_canonical.json
+COPY test/correction_example.json /usr/share/thermal-batch/correction_example.json
+COPY test/correction_conflict.json /usr/share/thermal-batch/correction_conflict.json
 
 ENV TB_PORT=8080 \
     TB_HOST=0.0.0.0

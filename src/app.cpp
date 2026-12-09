@@ -7,8 +7,12 @@
  *   thermal-batch solve [request.json]
  *       Solve one batch request from a file (default: stdin) and print the
  *       JSON response to stdout.
+ *   thermal-batch correct [correction.json]
+ *       Run the thermal-expansion correction API on one specimen round
+ *       (or a {"corrections":[...]} wrapper) and print the JSON response.
  *   thermal-batch selftest
- *       Built-in checks against the worked example + a 32-group timing run.
+ *       Built-in checks against the worked example + correction canonical
+ *       case + a 32-group timing run.
  *   thermal-batch bench [group_count]
  *       Time a full batch of deterministic in-range groups.
  *   thermal-batch check <url>
@@ -17,6 +21,8 @@
  */
 #include "thermal_batch/thermal_batch.hpp"
 #include "thermal_batch/thermal_batch_c.h"
+#include "thermal_batch/thermal_correction.hpp"
+#include "thermal_batch/thermal_correction_c.h"
 #include "minjson.hpp"
 
 #include <arpa/inet.h>
@@ -173,6 +179,595 @@ ParsedRequest parse_batch_body(const std::string& body) {
     return extract_groups(root);
 }
 
+/* ===================== thermal-expansion correction =================== */
+
+// Defined later in this translation unit (response building section).
+Value error_json(const std::string& message, const char* code);
+
+namespace correction_api {
+
+const std::vector<std::string>& segment_keys() {
+    static const std::vector<std::string> keys = {
+        "segments", "gauges", "gauge_segments", "gauge_segments",
+        "gauge_lengths", "strain_gauges", "mark_segments", "sections",
+        "measurement_segments", "gauge", "gauges_lengths"};
+    return keys;
+}
+
+const std::vector<std::string>& record_keys() {
+    static const std::vector<std::string> keys = {
+        "temperature_records", "temp_records", "temperature_measurements",
+        "temperature_data", "thermal_records", "probe_records",
+        "quarter_records", "temp_measurements", "temperature", "records",
+        "temp_data"};
+    return keys;
+}
+
+const Value* find_array_key(const Value& obj,
+                            std::initializer_list<const char*> keys) {
+    for (const char* k : keys) {
+        if (const Value* v = obj.find(k)) {
+            if (v->is(Value::Array)) return v;
+        }
+    }
+    return nullptr;
+}
+
+double number_or(const Value& obj, std::initializer_list<const char*> keys,
+                 double fallback, bool* present = nullptr) {
+    for (const char* k : keys) {
+        if (const Value* v = obj.find(k)) {
+            if (v->is(Value::Number) || v->is(Value::Bool)) {
+                if (present) *present = true;
+                return v->as_number();
+            }
+            if (v->is(Value::String)) {
+                char* end = nullptr;
+                double d = std::strtod(v->string.c_str(), &end);
+                if (end != v->string.c_str() && std::isfinite(d)) {
+                    if (present) *present = true;
+                    return d;
+                }
+            }
+        }
+    }
+    if (present) *present = false;
+    return fallback;
+}
+
+/// Read a 2-number position pair from either scalar x0/x1-style keys or a
+/// two-element array/object key.  Returns false only when a present pair is
+/// malformed; missing endpoints default to the full strip [0,1].
+bool parse_endpoints(const Value& seg, double& x0, double& x1,
+                     std::string& error, size_t idx) {
+    bool h0 = false, h1 = false;
+    x0 = number_or(seg, {"x0", "x_start", "start_x", "left_x", "x_left",
+                         "position_start", "start_position", "pos0", "a",
+                         "left", "from", "x_begin", "begin_x", "xa"},
+                   0.0, &h0);
+    x1 = number_or(seg, {"x1", "x_end", "end_x", "right_x", "x_right",
+                         "position_end", "end_position", "pos1", "b",
+                         "right", "to", "x_finish", "xb"},
+                   1.0, &h1);
+
+    const Value* pair = nullptr;
+    for (const char* k : {"positions", "endpoints", "ends", "coordinates",
+                          "gauge_positions", "position_pair", "x_pair"}) {
+        if (const Value* v = seg.find(k)) { pair = v; break; }
+    }
+    if (pair) {
+        if (pair->is(Value::Array) && pair->array.size() == 2 &&
+            pair->array[0].is(Value::Number) &&
+            pair->array[1].is(Value::Number)) {
+            x0 = pair->array[0].number;
+            x1 = pair->array[1].number;
+            h0 = h1 = true;
+        } else if (pair->is(Value::Array) && pair->array.size() == 2 &&
+                   pair->array[0].is(Value::Object) &&
+                   pair->array[1].is(Value::Object)) {
+            x0 = number_or(pair->array[0], {"x", "position", "pos", "coordinate"},
+                           x0);
+            x1 = number_or(pair->array[1], {"x", "position", "pos", "coordinate"},
+                           x1);
+            h0 = h1 = true;
+        } else if (pair->is(Value::Object)) {
+            if (const Value* p0 = pair->find_any({"start", "left", "x0"})) {
+                if (p0->is(Value::Object))
+                    x0 = number_or(*p0, {"x", "position"}, x0);
+                else if (p0->is(Value::Number)) x0 = p0->number;
+                h0 = true;
+            }
+            if (const Value* p1 = pair->find_any({"end", "right", "x1"})) {
+                if (p1->is(Value::Object))
+                    x1 = number_or(*p1, {"x", "position"}, x1);
+                else if (p1->is(Value::Number)) x1 = p1->number;
+                h1 = true;
+            }
+        } else {
+            error = "segment " + std::to_string(idx) +
+                    ": endpoint positions must be two numbers";
+            return false;
+        }
+    }
+    if (!h0) x0 = 0.0;
+    if (!h1) x1 = 1.0;
+    if (!std::isfinite(x0) || !std::isfinite(x1)) {
+        error = "segment " + std::to_string(idx) + ": endpoints must be finite";
+        return false;
+    }
+    return true;
+}
+
+bool parse_readings(const Value& seg, std::vector<double>& out,
+                    std::string& error, size_t idx) {
+    const Value* arr = find_array_key(
+        seg, {"readings", "reading", "elongation", "elongations",
+              "total_elongation", "total_elongations", "total_extension",
+              "extension", "extensions", "displacement", "displacements",
+              "measurements", "measurement", "values", "data", "samples",
+              "total_readings", "camera_readings", "length_readings",
+              "delta_l", "dl", "y", "total_elongation_series"});
+    if (!arr) {
+        error = "segment " + std::to_string(idx) +
+                ": missing numeric \"readings\" array (2000 total-elongation "
+                "samples)";
+        return false;
+    }
+    out.reserve(arr->array.size());
+    for (size_t k = 0; k < arr->array.size(); ++k) {
+        const Value& el = arr->array[k];
+        if (!el.is(Value::Number)) {
+            error = "segment " + std::to_string(idx) + " readings[" +
+                    std::to_string(k) + "] must be a number";
+            return false;
+        }
+        if (!std::isfinite(el.number)) {
+            error = "segment " + std::to_string(idx) + " readings[" +
+                    std::to_string(k) + "] must be finite";
+            return false;
+        }
+        out.push_back(el.number);
+    }
+    return true;
+}
+
+bool parse_record_interval(const Value& rec, double& lo, double& hi,
+                           std::string& error, size_t idx) {
+    bool has_lo = false, has_hi = false;
+    lo = number_or(rec, {"rise_low", "low", "lower", "min", "temp_low",
+                         "temperature_low", "rise_min", "lower_bound", "lo",
+                         "temperature_rise_low"},
+                   0.0, &has_lo);
+    hi = number_or(rec, {"rise_high", "high", "upper", "max", "temp_high",
+                         "temperature_high", "rise_max", "upper_bound", "hi",
+                         "temperature_rise_high"},
+                   0.0, &has_hi);
+
+    const Value* iv = nullptr;
+    for (const char* k : {"interval", "range", "closed_interval", "bounds",
+                          "rise_interval", "temperature_interval",
+                          "rise_range"}) {
+        if (const Value* v = rec.find(k)) { iv = v; break; }
+    }
+    if (iv) {
+        if (iv->is(Value::Array) && iv->array.size() == 2 &&
+            iv->array[0].is(Value::Number) && iv->array[1].is(Value::Number)) {
+            lo = iv->array[0].number;
+            hi = iv->array[1].number;
+            has_lo = has_hi = true;
+        } else if (iv->is(Value::Object)) {
+            lo = number_or(*iv, {"low", "lower", "min", "lo", "rise_low"}, lo,
+                           &has_lo);
+            hi = number_or(*iv, {"high", "upper", "max", "hi", "rise_high"}, hi,
+                           &has_hi);
+        } else {
+            error = "temperature record " + std::to_string(idx) +
+                    ": interval must be a [low, high] array or object";
+            return false;
+        }
+    }
+    if (!has_lo || !has_hi) {
+        error = "temperature record " + std::to_string(idx) +
+                ": missing closed rise interval (rise_low/rise_high or "
+                "\"interval\":[lo,hi])";
+        return false;
+    }
+    if (!std::isfinite(lo) || !std::isfinite(hi) || lo > hi) {
+        error = "temperature record " + std::to_string(idx) +
+                ": interval bounds must be finite with low <= high";
+        return false;
+    }
+    return true;
+}
+
+/// Parse one correction request object.  `root` may itself be the request or a
+/// wrapper object containing it.
+bool parse_correction_request(const Value& root_in, CorrectionRequest& req,
+                              std::string& error) {
+    const Value* root = &root_in;
+    if (root_in.is(Value::Object)) {
+        const Value* wrapped = nullptr;
+        for (const char* k : {"correction", "correction_request",
+                              "correctionRequest", "request", "payload",
+                              "body", "task"}) {
+            if (const Value* v = root_in.find(k)) {
+                if (v->is(Value::Object) &&
+                    (v->find_any(segment_keys()) != nullptr ||
+                     v->find("segments") != nullptr)) {
+                    wrapped = v;
+                    break;
+                }
+            }
+        }
+        if (wrapped) root = wrapped;
+    }
+    if (!root->is(Value::Object)) {
+        error = "correction request must be a JSON object";
+        return false;
+    }
+
+    bool has_p = false, has_w = false;
+    req.period = number_or(*root, {"period", "period_s", "period_seconds",
+                                   "cycle", "cycle_period", "periodSec", "T"},
+                           0.1, &has_p);
+    req.on_time = number_or(*root,
+                            {"on_time", "on_time_s", "ontime", "on",
+                             "pulse_width", "pulse_duration", "pulse", "ton",
+                             "t_on", "on_duration", "power_on_time",
+                             "energize_time"},
+                            0.03, &has_w);
+    bool has_m = false;
+    double phases = number_or(*root, {"phase_count", "samples", "n_phases"},
+                              0.0, &has_m);
+    if (has_m) req.phase_count = static_cast<int>(phases);
+    double modes = number_or(*root, {"mode_count", "modes"}, 0.0);
+    req.mode_count = static_cast<int>(modes);
+
+    if (!has_p) {
+        error = "missing numeric \"period\" (seconds)";
+        return false;
+    }
+    if (!has_w) {
+        error = "missing numeric \"on_time\" (must be >0 and <period)";
+        return false;
+    }
+
+    const Value* segs = nullptr;
+    for (const auto& k : segment_keys()) {
+        if (const Value* v = root->find(k)) {
+            segs = v;
+            break;
+        }
+    }
+    if (!segs || !segs->is(Value::Array) || segs->array.empty()) {
+        error = "request must contain a non-empty \"segments\" array "
+                "(1..32 gauge segments, each with endpoints and 2000 readings)";
+        return false;
+    }
+    if (segs->array.size() > static_cast<size_t>(kMaxCorrectionSegments)) {
+        error = "at most 32 gauge segments per correction request (got " +
+                std::to_string(segs->array.size()) + ")";
+        return false;
+    }
+    req.segments.reserve(segs->array.size());
+    for (size_t i = 0; i < segs->array.size(); ++i) {
+        const Value& item = segs->array[i];
+        if (!item.is(Value::Object)) {
+            error = "segment " + std::to_string(i) + " must be a JSON object";
+            return false;
+        }
+        GaugeSegment g;
+        if (!parse_endpoints(item, g.x0, g.x1, error, i)) return false;
+        if (!parse_readings(item, g.readings, error, i)) return false;
+        req.segments.push_back(std::move(g));
+    }
+
+    const Value* recs = nullptr;
+    for (const auto& k : record_keys()) {
+        if (const Value* v = root->find(k)) { recs = v; break; }
+    }
+    if (recs) {
+        if (!recs->is(Value::Array)) {
+            error = "\"temperature_records\" must be a JSON array";
+            return false;
+        }
+        if (recs->array.size() >
+            static_cast<size_t>(kMaxTemperatureRecords)) {
+            error = "at most 32 temperature records (got " +
+                    std::to_string(recs->array.size()) + ")";
+            return false;
+        }
+        req.temperature_records.reserve(recs->array.size());
+        for (size_t j = 0; j < recs->array.size(); ++j) {
+            const Value& item = recs->array[j];
+            if (!item.is(Value::Object)) {
+                error = "temperature record " + std::to_string(j) +
+                        " must be a JSON object";
+                return false;
+            }
+            TemperatureRecord rec;
+            bool has_k = false;
+            double kd = number_or(item,
+                                  {"phase_index", "phase_idx", "phase",
+                                   "index", "sample_index", "k",
+                                   "phase_number", "sample", "phaseNo"},
+                                  -1.0, &has_k);
+            if (!has_k || kd < 0.0 || kd != std::floor(kd)) {
+                error = "temperature record " + std::to_string(j) +
+                        ": missing/invalid integer \"phase_index\"";
+                return false;
+            }
+            rec.phase_index = static_cast<int>(kd);
+            if (!parse_record_interval(item, rec.rise_low, rec.rise_high,
+                                       error, j))
+                return false;
+            req.temperature_records.push_back(rec);
+        }
+    }
+
+    std::string verr = validate_correction_request(req);
+    if (!verr.empty()) {
+        error = verr;
+        return false;
+    }
+    return true;
+}
+
+bool root_looks_like_correction(const Value& root) {
+    if (!root.is(Value::Object)) return false;
+    if (root.find_any(segment_keys()) != nullptr) return true;
+    for (const char* k : {"correction", "correction_request", "request",
+                          "payload"}) {
+        if (const Value* v = root.find(k)) {
+            if (v->is(Value::Object) &&
+                v->find_any(segment_keys()) != nullptr)
+                return true;
+        }
+    }
+    return false;
+}
+
+/* ----------------------- correction response -------------------------- */
+
+Value segment_correction_json(const SegmentCorrection& s) {
+    Value o(Value::Object);
+    o.object.emplace_back("index", Value(s.index));
+    o.object.emplace_back("ok", Value(s.ok));
+    o.object.emplace_back("x0", Value(s.x0));
+    o.object.emplace_back("x1", Value(s.x1));
+    o.object.emplace_back("start_position", Value(s.x0));
+    o.object.emplace_back("end_position", Value(s.x1));
+    o.object.emplace_back("gauge_length", Value(s.gauge_length));
+    // Primary documented fields plus the common naming aliases.
+    o.object.emplace_back("peak_to_peak_min", Value(s.pp_min));
+    o.object.emplace_back("peak_to_peak_max", Value(s.pp_max));
+    o.object.emplace_back("pp_min", Value(s.pp_min));
+    o.object.emplace_back("pp_max", Value(s.pp_max));
+    o.object.emplace_back("min_peak_to_peak", Value(s.pp_min));
+    o.object.emplace_back("max_peak_to_peak", Value(s.pp_max));
+    o.object.emplace_back("min_pp", Value(s.pp_min));
+    o.object.emplace_back("max_pp", Value(s.pp_max));
+    o.object.emplace_back("mechanical_pp_min", Value(s.pp_min));
+    o.object.emplace_back("mechanical_pp_max", Value(s.pp_max));
+    o.object.emplace_back("mechanical_peak_to_peak_min", Value(s.pp_min));
+    o.object.emplace_back("mechanical_peak_to_peak_max", Value(s.pp_max));
+    o.object.emplace_back("min_mechanical_peak_to_peak", Value(s.pp_min));
+    o.object.emplace_back("max_mechanical_peak_to_peak", Value(s.pp_max));
+    o.object.emplace_back("min", Value(s.pp_min));
+    o.object.emplace_back("max", Value(s.pp_max));
+    o.object.emplace_back("range_min", Value(s.pp_min));
+    o.object.emplace_back("range_max", Value(s.pp_max));
+    o.object.emplace_back("strength_at_min", Value(s.strength_at_min));
+    o.object.emplace_back("strength_at_max", Value(s.strength_at_max));
+    o.object.emplace_back("strength_at_pp_min", Value(s.strength_at_min));
+    o.object.emplace_back("strength_at_pp_max", Value(s.strength_at_max));
+    if (!s.ok) o.object.emplace_back("error", Value(s.error));
+    return o;
+}
+
+Value correction_response_json(const CorrectionRequest& req,
+                               const CorrectionResult& cr) {
+    Value root(Value::Object);
+    root.object.emplace_back("ok", Value(cr.ok));
+    root.object.emplace_back("service", Value("thermal-batch"));
+    root.object.emplace_back("api", Value("thermal-expansion-correction"));
+    root.object.emplace_back("version", Value(version()));
+    root.object.emplace_back("phase_count", Value(cr.phase_count));
+    root.object.emplace_back("period", Value(req.period));
+    root.object.emplace_back("on_time", Value(req.on_time));
+    Value strength_bounds(Value::Array);
+    strength_bounds.array.emplace_back(Value(kStrengthMin));
+    strength_bounds.array.emplace_back(Value(kStrengthMax));
+    root.object.emplace_back("strength_bounds", std::move(strength_bounds));
+    root.object.emplace_back("strength_min", Value(kStrengthMin));
+    root.object.emplace_back("strength_max", Value(kStrengthMax));
+    root.object.emplace_back("temperature_record_count",
+                             Value(cr.record_count));
+    root.object.emplace_back("segment_count", Value(cr.segment_count));
+    root.object.emplace_back("count", Value(cr.segment_count));
+    root.object.emplace_back("solve_cpu_seconds", Value(cr.solve_cpu_seconds));
+
+    if (cr.contradiction || !cr.ok) {
+        root.object.emplace_back("code", Value(cr.code.empty()
+                                                  ? std::string("error")
+                                                  : cr.code));
+        root.object.emplace_back("error", Value(cr.error));
+        root.object.emplace_back("contradiction", Value(cr.contradiction));
+        root.object.emplace_back("temperature_records_consistent",
+                                 Value(!cr.contradiction));
+        if (cr.conflicting_record >= 0 &&
+            cr.conflicting_record < cr.record_count) {
+            const TemperatureRecord& rec =
+                req.temperature_records[static_cast<size_t>(
+                    cr.conflicting_record)];
+            Value crv(Value::Object);
+            crv.object.emplace_back("index", Value(cr.conflicting_record));
+            crv.object.emplace_back("phase_index", Value(rec.phase_index));
+            crv.object.emplace_back("rise_low", Value(rec.rise_low));
+            crv.object.emplace_back("rise_high", Value(rec.rise_high));
+            root.object.emplace_back("conflicting_record", std::move(crv));
+        }
+        root.object.emplace_back("feasible_strength", Value());
+        root.object.emplace_back("feasible_strength_range", Value());
+        Value empty_arr(Value::Array);
+        root.object.emplace_back("segments", std::move(empty_arr));
+        root.object.emplace_back("results", Value(Value::Array));
+        return root;
+    }
+
+    Value fs(Value::Object);
+    fs.object.emplace_back("min", Value(cr.feasible_strength_min));
+    fs.object.emplace_back("max", Value(cr.feasible_strength_max));
+    root.object.emplace_back("feasible_strength", std::move(fs));
+    Value fsr(Value::Array);
+    fsr.array.emplace_back(Value(cr.feasible_strength_min));
+    fsr.array.emplace_back(Value(cr.feasible_strength_max));
+    root.object.emplace_back("feasible_strength_range", std::move(fsr));
+    root.object.emplace_back("feasible_strength_min",
+                             Value(cr.feasible_strength_min));
+    root.object.emplace_back("feasible_strength_max",
+                             Value(cr.feasible_strength_max));
+    root.object.emplace_back("temperature_records_consistent", Value(true));
+    root.object.emplace_back("contradiction", Value(false));
+
+    Value segs(Value::Array);
+    for (const SegmentCorrection& s : cr.segments)
+        segs.array.push_back(segment_correction_json(s));
+    // Same per-segment array under the other common response names.
+    Value results = segs;
+    Value gauges = segs;
+    root.object.emplace_back("segments", std::move(segs));
+    root.object.emplace_back("results", std::move(results));
+    root.object.emplace_back("gauges", std::move(gauges));
+    return root;
+}
+
+/// Solve an array of correction requests (the {"corrections":[...]} wrapper
+/// and the legacy {"groups":[correction-shaped, ...]} envelope).
+std::string solve_correction_array(const Value& batch_arr, int& http_status) {
+    if (batch_arr.array.empty() ||
+        batch_arr.array.size() > static_cast<size_t>(kMaxGroups)) {
+        http_status = 400;
+        return minjson::dump(error_json(
+            "corrections array must contain 1..32 requests",
+            "invalid_request"));
+    }
+    Value out(Value::Object);
+    out.object.emplace_back("ok", Value(true));
+    out.object.emplace_back("service", Value("thermal-batch"));
+    out.object.emplace_back("api",
+                            Value("thermal-expansion-correction"));
+    out.object.emplace_back("version", Value(version()));
+    Value arr(Value::Array);
+    double cpu_total = 0.0;
+    for (size_t i = 0; i < batch_arr.array.size(); ++i) {
+        CorrectionRequest req;
+        std::string err;
+        if (!parse_correction_request(batch_arr.array[i], req, err)) {
+            http_status = 400;
+            return minjson::dump(error_json(
+                "correction request " + std::to_string(i) + ": " + err,
+                "invalid_request"));
+        }
+        CorrectionResult cr = solve_correction(req);
+        cpu_total += cr.solve_cpu_seconds;
+        arr.array.push_back(correction_response_json(req, cr));
+        if (!cr.ok && !cr.contradiction) {
+            http_status = 400;
+            return minjson::dump(error_json(
+                "correction request " + std::to_string(i) + ": " + cr.error,
+                "invalid_request"));
+        }
+    }
+    out.object.emplace_back("count",
+                            Value(static_cast<int>(batch_arr.array.size())));
+    out.object.emplace_back("solve_cpu_seconds", Value(cpu_total));
+    out.object.emplace_back("corrections", std::move(arr));
+    http_status = 200;
+    return minjson::dump(out);
+}
+
+/// True when a parsed request body is correction-shaped: a top-level
+/// segments/gauge array, a correction wrapper, or a legacy {"groups":[...]}
+/// envelope whose items carry gauge segments.
+bool body_is_correction_shape(const Value& root) {
+    if (root_looks_like_correction(root)) return true;
+    if (root.is(Value::Object)) {
+        if (const Value* gs = root.find("groups")) {
+            if (gs->is(Value::Array)) {
+                for (const Value& item : gs->array) {
+                    if (item.is(Value::Object) &&
+                        item.find_any(segment_keys()) != nullptr)
+                        return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/// Parse + solve one correction body.  Supports a single request object, a
+/// wrapper object, a {"corrections":[...]} / {"requests":[...]} batch and
+/// the legacy {"groups":[correction-shaped, ...]} envelope.
+std::string solve_correction_body(const std::string& body, int& http_status) {
+    Value root;
+    std::string jerr;
+    if (!minjson::parse(body, root, jerr)) {
+        http_status = 400;
+        return minjson::dump(error_json(
+            "invalid JSON: " + jerr, "invalid_request"));
+    }
+
+    // Multi-request wrapper: {"corrections": [req, ...]} (also "requests").
+    const Value* batch_arr = nullptr;
+    if (root.is(Value::Object)) {
+        for (const char* k : {"corrections", "correction_requests",
+                              "requests", "tasks"}) {
+            if (const Value* v = root.find(k)) {
+                if (v->is(Value::Array)) { batch_arr = v; break; }
+            }
+        }
+        // Legacy envelope: {"groups": [ {period,on_time,segments...}, ... ]}.
+        if (!batch_arr) {
+            if (const Value* gs = root.find("groups")) {
+                if (gs->is(Value::Array)) {
+                    for (const Value& item : gs->array) {
+                        if (item.is(Value::Object) &&
+                            item.find_any(segment_keys()) != nullptr) {
+                            batch_arr = gs;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (batch_arr)
+        return solve_correction_array(*batch_arr, http_status);
+
+    CorrectionRequest req;
+    std::string perr;
+    if (!parse_correction_request(root, req, perr)) {
+        http_status = 400;
+        Value e = error_json(perr, "invalid_request");
+        e.object.emplace_back("api", Value("thermal-expansion-correction"));
+        return minjson::dump(e);
+    }
+    try {
+        CorrectionResult cr = solve_correction(req);
+        http_status = 200;  // domain contradiction is a reported result, not
+                            // a transport error; body carries ok=false.
+        return minjson::dump(correction_response_json(req, cr));
+    } catch (const std::exception& e) {
+        http_status = 500;
+        return minjson::dump(error_json(std::string("correction failure: ") +
+                                            e.what(),
+                                        "internal_error"));
+    }
+}
+
+}  // namespace correction_api
+
 /* ----------------------- response building ---------------------------- */
 
 Value segment_json(const Segment& s) {
@@ -248,6 +843,18 @@ Value error_json(const std::string& message, const char* code) {
 }
 
 std::string solve_body(const std::string& body, int& http_status) {
+    // The correction endpoint shape (top-level "segments" gauge array) is
+    // unambiguous; route it to the thermal-expansion correction solver even
+    // when posted to the legacy /api/v1/batch URL for bench convenience.
+    {
+        Value probe_root;
+        std::string probe_err;
+        if (minjson::parse(body, probe_root, probe_err) &&
+            correction_api::body_is_correction_shape(probe_root)) {
+            return correction_api::solve_correction_body(body, http_status);
+        }
+    }
+
     ParsedRequest pr = parse_batch_body(body);
     if (!pr.ok) {
         http_status = 400;
@@ -300,34 +907,89 @@ void send_http(int fd, int status, const std::string& content_type,
 
 const char* kIndexHtml = R"HTML(<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
-<title>热条周期脉冲批算服务</title>
+<title>热条周期脉冲 · 批算与热胀修正服务</title>
 <style>
-body{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem;color:#1a2233}
-h1{font-size:1.4rem} textarea{width:100%;height:220px;font-family:ui-monospace,monospace;font-size:13px}
-button{padding:.6rem 1.4rem;font-size:1rem;margin:.6rem 0;cursor:pointer}
-pre{background:#0f172a;color:#d7e3f4;padding:1rem;border-radius:8px;overflow:auto;font-size:13px}
+body{font-family:system-ui,sans-serif;max-width:1000px;margin:2rem auto;padding:0 1rem;color:#1a2233}
+h1{font-size:1.4rem} h2{font-size:1.1rem;margin-top:2rem;border-top:1px solid #d7dee9;padding-top:1rem}
+textarea{width:100%;height:200px;font-family:ui-monospace,monospace;font-size:13px}
+button{padding:.55rem 1.3rem;font-size:1rem;margin:.5rem .4rem .5rem 0;cursor:pointer}
+pre{background:#0f172a;color:#d7e3f4;padding:1rem;border-radius:8px;overflow:auto;font-size:13px;max-height:420px}
 code{background:#eef2f7;padding:.1rem .35rem;border-radius:4px}
+.tabs button{background:#eef2f7;border:1px solid #cdd6e4;border-radius:6px}
+.tabs button.active{background:#1d4ed8;color:#fff;border-color:#1d4ed8}
 </style></head><body>
-<h1>热条周期脉冲试验 · 批算 API（C++ 求解库）</h1>
-<p>端点 <code>POST /api/v1/batch</code>，一次最多 32 组。每组字段：
-<code>period</code>（0.01–1 秒）、<code>on_time</code>（&gt;0 且 &lt;period）、
-<code>limit</code>（温升上限）。采样 2000 相位，探头位于距左端 1/4。</p>
+<h1>热条周期脉冲试验 · 批算 API 与热胀修正 API（C++ 求解库）</h1>
+<p>原批算端点 <code>POST /api/v1/batch</code>（最多 32 组，字段
+<code>period</code> / <code>on_time</code> / <code>limit</code>）。
+热胀修正端点 <code>POST /api/v1/correction</code>：输入周期、通电时长、
+最多 32 段标距（每段两端位置 + 一轮 2000 个总伸长读数）与可选最多 32 笔
+<code>x=1/4</code> 测温闭区间记录；热源强度 S∈[0.8,1.2] 整轮共用，
+返回逐段扣除热胀后机械伸长峰峰值的可达最小/最大值。</p>
+
+<div class="tabs">
+  <button id="tab-batch" class="active" onclick="showTab('batch')">温度批算 /batch</button>
+  <button id="tab-corr" onclick="showTab('corr')">热胀修正 /correction</button>
+</div>
+
+<section id="panel-batch">
 <textarea id="req">{"groups":[
   {"period":0.1,"on_time":0.03,"limit":0.009}
 ]}</textarea><br>
-<button onclick="run()">提交批算</button>
-<pre id="out">结果将显示在这里…</pre>
+<button onclick="runBatch()">提交批算</button>
+<pre id="out-batch">结果将显示在这里…</pre>
+</section>
+
+<section id="panel-corr" style="display:none">
+<textarea id="req-corr">{"period":0.1,"on_time":0.03,"segments":[
+  {"x0":0.0,"x1":1.0,"readings":[0]}
+]}</textarea><br>
+<button onclick="fillCanonical()">填入题给样例（全条标距 + 2000 个零读数）</button>
+<button onclick="runCorrection()">提交热胀修正</button>
+<pre id="out-corr">结果将显示在这里…</pre>
+</section>
+
 <script>
-async function run(){
-  const body=document.getElementById('req').value;
-  document.getElementById('out').textContent='计算中…';
+function showTab(name){
+  document.getElementById('panel-batch').style.display = name==='batch'?'block':'none';
+  document.getElementById('panel-corr').style.display = name==='corr'?'block':'none';
+  document.getElementById('tab-batch').classList.toggle('active', name==='batch');
+  document.getElementById('tab-corr').classList.toggle('active', name==='corr');
+}
+function fillCanonical(){
+  const zeros = new Array(2000).fill(0);
+  document.getElementById('req-corr').value = JSON.stringify({
+    period:0.1, on_time:0.03,
+    segments:[{x0:0.0, x1:1.0, readings:zeros}]
+  }, null, 1);
+}
+async function postJson(url, body, outId){
+  const out = document.getElementById(outId);
+  out.textContent = '计算中…';
   try{
-    const r=await fetch('/api/v1/batch',{method:'POST',
-      headers:{'Content-Type':'application/json'},body});
-    const t=await r.text();
-    let j; try{j=JSON.parse(t);}catch(e){document.getElementById('out').textContent=t;return;}
-    document.getElementById('out').textContent=JSON.stringify(j,null,2);
-  }catch(e){document.getElementById('out').textContent='请求失败: '+e;}
+    const r = await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body});
+    const t = await r.text();
+    let j; try{ j=JSON.parse(t);}catch(e){ out.textContent=t; return; }
+    out.textContent = 'HTTP '+r.status+'\n'+JSON.stringify(j,null,2);
+  }catch(e){ out.textContent='请求失败: '+e; }
+}
+function runBatch(){
+  postJson('/api/v1/batch', document.getElementById('req').value, 'out-batch');
+}
+function runCorrection(){
+  let body = document.getElementById('req-corr').value;
+  // Convenience: a placeholder "[0]" readings array is expanded to 2000 zeros
+  // when the user has not used the fill button.
+  try{
+    const j = JSON.parse(body);
+    if (j && Array.isArray(j.segments)){
+      for (const s of j.segments){
+        if (Array.isArray(s.readings) && s.readings.length===1 && s.readings[0]===0)
+          s.readings = new Array(2000).fill(0);
+      }
+      body = JSON.stringify(j);
+    }
+  }catch(e){}
+  postJson('/api/v1/correction', body, 'out-corr');
 }
 </script></body></html>)HTML";
 
@@ -364,6 +1026,7 @@ void handle_client(int cfd) {
     while (path.size() > 1 && path.back() == '/') path.pop_back();
 
     long content_length = 0;
+    bool expect_continue = false;
     std::string hline;
     while (std::getline(hs, hline)) {
         if (!hline.empty() && hline.back() == '\r') hline.pop_back();
@@ -374,13 +1037,20 @@ void handle_client(int cfd) {
         while (!value.empty() && (value[0] == ' ' || value[0] == '\t'))
             value.erase(value.begin());
         for (char& c : name) c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
+        for (char& c : value) c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
         if (name == "content-length") content_length = std::strtol(value.c_str(), nullptr, 10);
+        if (name == "expect" && value.find("100-continue") != std::string::npos)
+            expect_continue = true;
     }
-    if (content_length < 0 || content_length > 4 * 1024 * 1024) {
+    if (content_length < 0 || content_length > 16 * 1024 * 1024) {
         send_http(cfd, 400, "application/json",
                   minjson::dump(error_json("invalid Content-Length", "bad_request")));
         return;
     }
+    // Acknowledge "Expect: 100-continue" (used by curl for large POSTs) so
+    // the client sends the body immediately instead of waiting ~1 s.
+    if (expect_continue && content_length > 0)
+        send_all(cfd, "HTTP/1.1 100 Continue\r\n\r\n");
     while (static_cast<long>(body.size()) < content_length) {
         ssize_t n = ::recv(cfd, tmp, sizeof(tmp), 0);
         if (n <= 0) break;
@@ -417,11 +1087,45 @@ void handle_client(int cfd) {
         Value endpoints(Value::Array);
         endpoints.array.emplace_back(Value("POST /api/v1/batch"));
         endpoints.array.emplace_back(Value("POST /batch (alias)"));
+        endpoints.array.emplace_back(Value("POST /api/v1/correction"));
+        endpoints.array.emplace_back(Value(
+            "POST /api/v1/correct (thermal-expansion correction aliases)"));
         endpoints.array.emplace_back(Value("GET /healthz"));
         v.object.emplace_back("endpoints", std::move(endpoints));
         v.object.emplace_back("schema", Value(
             "{\"groups\":[{\"period\":0.1,\"on_time\":0.03,\"limit\":0.009}]}"));
+        v.object.emplace_back("correction_schema", Value(
+            "{\"period\":0.1,\"on_time\":0.03,\"segments\":[{\"x0\":0,"
+            "\"x1\":1,\"readings\":[0,...2000]}],"
+            "\"temperature_records\":[{\"phase_index\":809,"
+            "\"rise_low\":0.009,\"rise_high\":0.0095}]}"));
         send_http(cfd, 200, "application/json", minjson::dump(v));
+        return;
+    }
+
+    const bool correction_path =
+        path == "/api/v1/correction" || path == "/api/v1/correct" ||
+        path == "/api/v1/correction/solve" || path == "/api/v1/correct/solve" ||
+        path == "/api/v1/thermal-correction" ||
+        path == "/api/v1/thermal_correction" ||
+        path == "/api/v1/thermal-correction/solve" ||
+        path == "/api/v1/thermal-expansion-correction" ||
+        path == "/api/v1/thermal_expansion_correction" ||
+        path == "/api/v1/expansion-correction" ||
+        path == "/api/v1/expansion_correction" ||
+        path == "/api/v1/expansion" || path == "/api/v1/expand" ||
+        path == "/api/v1/elongation-correction" ||
+        path == "/api/v1/thermal-expansion" ||
+        path == "/api/v1/thermal_expansion" ||
+        path == "/api/correction" || path == "/api/correct" ||
+        path == "/api/correction/solve" ||
+        path == "/api/thermal-correction" || path == "/api/expansion" ||
+        path == "/correction" || path == "/correct" || path == "/expand" ||
+        path == "/correction/solve";
+    if (method == "POST" && correction_path) {
+        int status = 200;
+        std::string resp = correction_api::solve_correction_body(body, status);
+        send_http(cfd, status, "application/json", resp);
         return;
     }
 
@@ -516,6 +1220,29 @@ int cmd_solve(int argc, char** argv) {
     int status = 200;
     std::string resp = solve_body(body, status);
     std::cout << resp << "\n";
+    return status == 200 ? 0 : 1;
+}
+
+int cmd_correct(int argc, char** argv) {
+    std::string body;
+    if (argc >= 2) {
+        std::ifstream f(argv[1], std::ios::binary);
+        if (!f) {
+            std::cerr << "cannot open correction request file: " << argv[1]
+                      << "\n";
+            return 2;
+        }
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        body = ss.str();
+    } else {
+        body = read_all_stdin();
+    }
+    int status = 200;
+    std::string resp = correction_api::solve_correction_body(body, status);
+    std::cout << resp << "\n";
+    // Domain contradictions are HTTP/CLI success with ok=false in the body;
+    // only malformed requests map to exit code 1.
     return status == 200 ? 0 : 1;
 }
 
@@ -729,6 +1456,58 @@ int cmd_selftest() {
                                std::to_string(wr.forbidden.size()) + ")");
     }
 
+    // 6. Thermal-expansion correction: the task's canonical numeric case.
+    {
+        CorrectionRequest creq;
+        creq.period = 0.1;
+        creq.on_time = 0.03;
+        GaugeSegment full;
+        full.x0 = 0.0;
+        full.x1 = 1.0;
+        full.readings.assign(kCorrectionPhaseCount, 0.0);
+        creq.segments.push_back(full);
+        CorrectionResult cr = solve_correction(creq);
+        check(cr.ok && !cr.contradiction, "correction canonical solves");
+        if (cr.ok && !cr.segments.empty()) {
+            const SegmentCorrection& s = cr.segments[0];
+            check(std::fabs(s.pp_min - 0.00361490) <= 1e-7,
+                  "correction canonical pp_min within 1e-7 of 0.00361490 (" +
+                      std::to_string(s.pp_min) + ")");
+            check(std::fabs(s.pp_max - 0.00542235) <= 1e-7,
+                  "correction canonical pp_max within 1e-7 of 0.00542235 (" +
+                      std::to_string(s.pp_max) + ")");
+        }
+        // Contradiction path through the same core.
+        CorrectionRequest conflict_req = creq;
+        TemperatureRecord bad;
+        bad.phase_index = 809;
+        bad.rise_low = 0.0001;
+        bad.rise_high = 0.0002;
+        conflict_req.temperature_records.push_back(bad);
+        CorrectionResult cc = solve_correction(conflict_req);
+        check(cc.contradiction && cc.code == "temperature_conflict",
+              "correction temperature contradiction detected");
+
+        // 32-segment correction budget.
+        CorrectionRequest big;
+        big.period = 0.1;
+        big.on_time = 0.03;
+        for (int i = 0; i < kMaxCorrectionSegments; ++i) {
+            GaugeSegment g;
+            g.x0 = static_cast<double>(i) / 32.0;
+            g.x1 = static_cast<double>(i + 1) / 32.0;
+            g.readings.assign(kCorrectionPhaseCount,
+                              0.001 * std::sin(0.01 * i));
+            big.segments.push_back(g);
+        }
+        CorrectionResult br2 = solve_correction(big);
+        check(br2.ok && br2.segments.size() == kMaxCorrectionSegments,
+              "32-segment correction solves");
+        check(br2.solve_cpu_seconds <= 1.0,
+              "32-segment correction CPU " +
+                  std::to_string(br2.solve_cpu_seconds) + " s <= 1.0 s");
+    }
+
     if (failures == 0) {
         std::cout << "SELFTEST PASS (version " << version() << ")\n";
         return 0;
@@ -744,6 +1523,8 @@ int main(int argc, char** argv) {
         std::string cmd = argv[1];
         if (cmd == "serve") return cmd_serve(argc - 1, argv + 1);
         if (cmd == "solve") return cmd_solve(argc - 1, argv + 1);
+        if (cmd == "correct" || cmd == "correction")
+            return cmd_correct(argc - 1, argv + 1);
         if (cmd == "selftest") return cmd_selftest();
         if (cmd == "bench") return cmd_bench(argc - 1, argv + 1);
         if (cmd == "check" && argc >= 3) return cmd_check(argv[2]);
@@ -757,6 +1538,8 @@ int main(int argc, char** argv) {
                    "Usage:\n"
                    "  thermal-batch serve [--host 0.0.0.0] [--port 8080]\n"
                    "  thermal-batch solve [request.json]   (stdin if omitted)\n"
+                   "  thermal-batch correct [correction.json]  (thermal-expansion "
+                   "correction; stdin if omitted)\n"
                    "  thermal-batch selftest\n"
                    "  thermal-batch bench [group_count]\n"
                    "  thermal-batch check <url>\n";

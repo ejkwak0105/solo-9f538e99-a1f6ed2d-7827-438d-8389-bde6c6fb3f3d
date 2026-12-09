@@ -12,6 +12,7 @@ endif()
 # Core solver library: the link surface for bench programs.
 add_library(thermal_batch
     src/thermal_batch.cpp
+    src/thermal_correction.cpp
 )
 add_library(thermalbatch::thermal_batch ALIAS thermal_batch)
 target_include_directories(thermal_batch PUBLIC
@@ -43,6 +44,10 @@ if(THERMAL_BATCH_BUILD_TESTS)
     add_executable(test_solver test/test_solver.cpp)
     target_link_libraries(test_solver PRIVATE thermal_batch)
     add_test(NAME example_and_batch COMMAND test_solver)
+
+    add_executable(test_correction test/test_correction.cpp)
+    target_link_libraries(test_correction PRIVATE thermal_batch)
+    add_test(NAME thermal_correction COMMAND test_correction)
 endif()
 
 if(THERMAL_BATCH_BUILD_EXAMPLES)
@@ -54,6 +59,13 @@ if(THERMAL_BATCH_BUILD_EXAMPLES)
     # C example with the C++ driver to pull in libstdc++/libm.
     set_target_properties(c_link_example PROPERTIES LINKER_LANGUAGE CXX)
     target_link_libraries(c_link_example PRIVATE thermal_batch)
+
+    add_executable(correction_example examples/correction_example.cpp)
+    target_link_libraries(correction_example PRIVATE thermal_batch)
+
+    add_executable(correction_c_link examples/correction_c_link.c)
+    set_target_properties(correction_c_link PROPERTIES LINKER_LANGUAGE CXX)
+    target_link_libraries(correction_c_link PRIVATE thermal_batch)
 endif()
 
 install(TARGETS thermal_batch
@@ -63,6 +75,8 @@ install(TARGETS thermal_batch
 install(FILES
         include/thermal_batch/thermal_batch.hpp
         include/thermal_batch/thermal_batch_c.h
+        include/thermal_batch/thermal_correction.hpp
+        include/thermal_batch/thermal_correction_c.h
         DESTINATION include/thermal_batch)
 if(THERMAL_BATCH_BUILD_APP)
     install(TARGETS thermal-batch RUNTIME DESTINATION bin)

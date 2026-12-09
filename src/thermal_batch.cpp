@@ -48,7 +48,7 @@ namespace thermalbatch {
 namespace {
 
 constexpr double kPi = 3.141592653589793238462643383279502884;
-constexpr const char* kVersion = "1.0.0";
+constexpr const char* kVersion = "1.1.0";
 
 double cpu_seconds_now() {
 #if defined(__linux__) && defined(CLOCK_THREAD_CPUTIME_ID)
