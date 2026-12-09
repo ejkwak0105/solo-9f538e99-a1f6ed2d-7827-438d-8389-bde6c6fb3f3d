@@ -1,0 +1,7 @@
+.git
+.gitignore
+build/
+*.o
+*.a
+*.so
+*.so.*
